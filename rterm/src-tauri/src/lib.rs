@@ -38,6 +38,33 @@ struct Completion {
     prompt: String,
 }
 
+/// Dzieli polecenie profilu na program i argumenty (obsługa cudzysłowów).
+fn split_command(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_q = false;
+    let mut had = false;
+    for c in input.chars() {
+        match c {
+            '"' => {
+                in_q = !in_q;
+                had = true;
+            }
+            c if c.is_whitespace() && !in_q => {
+                if had || !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                    had = false;
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if had || !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
 fn emit_output(app: &AppHandle, id: &str, data: impl Into<String>) {
     let _ = app.emit(
         "pty-output",
@@ -55,7 +82,11 @@ fn create_terminal(
     shell: Option<String>,
     cols: u16,
     rows: u16,
+    lang: Option<String>,
 ) -> Result<String, String> {
+    if let Some(l) = lang {
+        builtin::set_lang(&l);
+    }
     let id = Uuid::new_v4().to_string();
     let mode = shell.unwrap_or_else(|| "builtin".to_string());
 
@@ -89,10 +120,13 @@ fn create_terminal(
         })
         .map_err(|e| e.to_string())?;
 
-    let _child = pair
-        .slave
-        .spawn_command(CommandBuilder::new(mode))
-        .map_err(|e| e.to_string())?;
+    let parts = split_command(&mode);
+    let Some((program, rest)) = parts.split_first() else {
+        return Err("empty profile command".to_string());
+    };
+    let mut cmd = CommandBuilder::new(program);
+    cmd.args(rest);
+    let _child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
 
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
@@ -107,12 +141,24 @@ fn create_terminal(
 
     thread::spawn(move || {
         let mut buf = [0u8; 4096];
+        // niedokończony znak UTF-8 z końca poprzedniej porcji danych
+        let mut carry: Vec<u8> = Vec::new();
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let data = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    emit_output(&app, &id_thread, data);
+                    carry.extend_from_slice(&buf[..n]);
+                    let valid = match std::str::from_utf8(&carry) {
+                        Ok(_) => carry.len(),
+                        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                        Err(_) => carry.len(),
+                    };
+                    let rest = carry.split_off(valid);
+                    let data = String::from_utf8_lossy(&carry).into_owned();
+                    carry = rest;
+                    if !data.is_empty() {
+                        emit_output(&app, &id_thread, data);
+                    }
                 }
                 Err(_) => break,
             }
@@ -147,6 +193,11 @@ fn write_terminal(state: State<'_, PtyState>, id: String, data: String) -> Resul
         h.input(&data);
     }
     Ok(())
+}
+
+#[tauri::command]
+fn set_language(lang: String) {
+    builtin::set_lang(&lang);
 }
 
 #[tauri::command]
@@ -222,7 +273,8 @@ pub fn run() {
             write_terminal,
             resize_terminal,
             close_terminal,
-            complete_terminal
+            complete_terminal,
+            set_language
         ])
         .run(tauri::generate_context!())
         .expect("błąd podczas uruchamiania aplikacji Tauri");

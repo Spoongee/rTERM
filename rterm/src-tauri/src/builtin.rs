@@ -28,6 +28,210 @@ pub type Sink = Arc<dyn Fn(String) + Send + Sync>;
 /// Callback wywoływany, gdy użytkownik wpisze `exit`.
 pub type ExitCb = Arc<dyn Fn() + Send + Sync>;
 
+// ---------------------------------------------------------------------------
+// Języki komunikatów (polski / angielski)
+// ---------------------------------------------------------------------------
+
+use std::sync::atomic::AtomicU8;
+use std::sync::OnceLock;
+
+/// 0 = nieustawiony (wykryj), 1 = polski, 2 = angielski.
+static LANG: AtomicU8 = AtomicU8::new(0);
+
+/// Ustawia język komunikatów: "pl" = polski, każdy inny = angielski.
+pub fn set_lang(code: &str) {
+    let v = if code.to_ascii_lowercase().starts_with("pl") { 1 } else { 2 };
+    LANG.store(v, Ordering::SeqCst);
+}
+
+#[cfg(windows)]
+fn system_locale() -> String {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultLocaleName(buf: *mut u16, len: i32) -> i32;
+    }
+    let mut buf = [0u16; 85];
+    // SAFETY: bufor ma 85 elementów, zgodnie z LOCALE_NAME_MAX_LENGTH.
+    let n = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if n > 1 { String::from_utf16_lossy(&buf[..(n as usize - 1)]) } else { String::new() }
+}
+
+#[cfg(not(windows))]
+fn system_locale() -> String {
+    ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).unwrap_or_default()
+}
+
+fn is_polish() -> bool {
+    match LANG.load(Ordering::SeqCst) {
+        1 => true,
+        2 => false,
+        _ => {
+            static DETECTED: OnceLock<bool> = OnceLock::new();
+            *DETECTED.get_or_init(|| {
+                let l = std::env::var("RTERM_LANG").unwrap_or_else(|_| system_locale());
+                l.to_ascii_lowercase().starts_with("pl")
+            })
+        }
+    }
+}
+
+/// Szablony komunikatów: (polski, angielski). `{nazwa}` i `{}` to miejsca na
+/// wartości; w angielskim wzorze odwołują się do tych samych wartości.
+const MESSAGES: &[(&str, &str)] = &[
+    ("Brak zamykającego apostrofu (')", "Missing closing apostrophe (')"),
+    ("Brak zamykającego cudzysłowu (\")", "Missing closing quote (\")"),
+    ("Brak nazwy pliku po operatorze przekierowania", "Missing file name after redirection operator"),
+    ("Brak nazwy pliku po operatorze '<'", "Missing file name after '<' operator"),
+    ("Brak polecenia przed '|'", "Missing command before '|'"),
+    ("Brak polecenia przed operatorem", "Missing command before operator"),
+    ("Brak polecenia po operatorze", "Missing command after operator"),
+    ("{name}: parametr '{a}' wymaga wartości", "{name}: parameter '{a}' requires a value"),
+    ("{name}: nieznany parametr '{a}'", "{name}: unknown parameter '{a}'"),
+    ("{name}: niejednoznaczny parametr '{a}'", "{name}: ambiguous parameter '{a}'"),
+    ("{name}: nie znaleziono powershell/pwsh do uruchomienia skryptu .ps1", "{name}: powershell/pwsh not found to run the .ps1 script"),
+    (
+        "{name}: Termin '{name}' nie jest rozpoznawany jako nazwa polecenia, funkcji, pliku skryptu lub programu wykonywalnego.",
+        "{name}: The term '{name}' is not recognized as the name of a cmdlet, function, script file, or executable program.",
+    ),
+    ("błąd uruchamiania '{name}': {e}", "failed to start '{name}': {e}"),
+    ("błąd oczekiwania na '{name}': {e}", "error while waiting for '{name}': {e}"),
+    ("cd: brak poprzedniego katalogu", "cd: no previous directory"),
+    ("cd: zbyt wiele argumentów (ujmij ścieżkę w cudzysłów)", "cd: too many arguments (quote the path)"),
+    ("cd: '{}' nie jest katalogiem", "cd: '{}' is not a directory"),
+    ("cd: nie znaleziono katalogu: {}", "cd: directory not found: {}"),
+    ("{name}: nie można uzyskać dostępu do '{t}': {e}", "{name}: cannot access '{t}': {e}"),
+    ("{name}: nie można odczytać '{}': {e}", "{name}: cannot read '{}': {e}"),
+    ("{name}: brak danych wejściowych (podaj plik lub użyj potoku)", "{name}: no input data (give a file or use a pipe)"),
+    ("{name}: nieprawidłowa liczba wierszy: '{s}'", "{name}: invalid number of lines: '{s}'"),
+    ("{name}: brak operandu", "{name}: missing operand"),
+    ("{name}: '{t}' już istnieje", "{name}: '{t}' already exists"),
+    ("{name}: nie można utworzyć '{t}': {e}", "{name}: cannot create '{t}': {e}"),
+    ("{name}: brak parametru -Path", "{name}: missing -Path parameter"),
+    ("{name}: nieobsługiwany typ elementu '{kind}' (użyj File lub Directory)", "{name}: unsupported item type '{kind}' (use File or Directory)"),
+    ("{name}: element '{target}' już istnieje", "{name}: item '{target}' already exists"),
+    ("{name}: nie można usunąć '{t}': {e}", "{name}: cannot remove '{t}': {e}"),
+    ("{name}: odmowa usunięcia katalogu głównego '{t}'", "{name}: refusing to remove root directory '{t}'"),
+    (
+        "{name}: nie można usunąć bieżącego katalogu ani jego przodka: '{t}'",
+        "{name}: cannot remove the current directory or one of its ancestors: '{t}'",
+    ),
+    (" (dla niepustego katalogu użyj -r)", " (use -r for a non-empty directory)"),
+    ("{name}: brak miejsca docelowego (użyj: {name} źródło cel)", "{name}: missing destination (use: {name} source destination)"),
+    ("{name}: brak źródła", "{name}: missing source"),
+    ("{name}: cel '{dest}' musi być istniejącym katalogiem", "{name}: destination '{dest}' must be an existing directory"),
+    ("{name}: nie można odczytać '{s}': {e}", "{name}: cannot read '{s}': {e}"),
+    ("{name}: nieprawidłowa ścieżka '{s}'", "{name}: invalid path '{s}'"),
+    ("{name}: '{s}' jest katalogiem (użyj -r)", "{name}: '{s}' is a directory (use -r)"),
+    ("{name}: nie można skopiować katalogu '{s}' do jego wnętrza", "{name}: cannot copy directory '{s}' into itself"),
+    ("{name}: nie można skopiować '{s}': {e}", "{name}: cannot copy '{s}': {e}"),
+    ("{name}: nie znaleziono '{s}'", "{name}: '{s}' not found"),
+    ("{name}: nie można przenieść katalogu '{s}' do jego wnętrza", "{name}: cannot move directory '{s}' into itself"),
+    ("{name}: nie można przenieść '{s}': {first}", "{name}: cannot move '{s}': {first}"),
+    ("{n}: polecenie wbudowane", "{n}: builtin command"),
+    ("set: nieprawidłowa nazwa zmiennej", "set: invalid variable name"),
+    ("export: nieprawidłowa nazwa zmiennej", "export: invalid variable name"),
+    (
+        "{name}: nieprawidłowy format daty '{fmt}' (składnia strftime, np. %Y-%m-%d)",
+        "{name}: invalid date format '{fmt}' (strftime syntax, e.g. %Y-%m-%d)",
+    ),
+    ("{name}: nieprawidłowy czas: '{s}'", "{name}: invalid time: '{s}'"),
+    ("{name}: podaj czas (np. {name} 2)", "{name}: specify a time (e.g. {name} 2)"),
+    ("{name}: brak wzorca", "{name}: missing pattern"),
+    ("{name}: nieprawidłowe wyrażenie regularne: {e}", "{name}: invalid regular expression: {e}"),
+    ("{name}: {f}: jest katalogiem (użyj -r)", "{name}: {f}: is a directory (use -r)"),
+    ("{name}: {f}: jest katalogiem", "{name}: {f}: is a directory"),
+    ("{name}: brak danych wejściowych (użyj potoku)", "{name}: no input data (use a pipe)"),
+];
+
+enum Ph {
+    Named(String),
+    Pos(usize),
+}
+
+fn parse_template(t: &str) -> (Vec<String>, Vec<Ph>) {
+    let mut lits = vec![String::new()];
+    let mut phs: Vec<Ph> = Vec::new();
+    let mut pos = 0usize;
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '{' {
+            let mut name = String::new();
+            for d in chars.by_ref() {
+                if d == '}' {
+                    break;
+                }
+                name.push(d);
+            }
+            if name.is_empty() {
+                phs.push(Ph::Pos(pos));
+                pos += 1;
+            } else {
+                phs.push(Ph::Named(name));
+            }
+            lits.push(String::new());
+        } else if let Some(last) = lits.last_mut() {
+            last.push(c);
+        }
+    }
+    (lits, phs)
+}
+
+struct Compiled {
+    re: regex::Regex,
+    pl_phs: Vec<Ph>,
+    en_lits: Vec<String>,
+    en_phs: Vec<Ph>,
+}
+
+fn compiled() -> &'static Vec<Compiled> {
+    static C: OnceLock<Vec<Compiled>> = OnceLock::new();
+    C.get_or_init(|| {
+        MESSAGES
+            .iter()
+            .filter_map(|(pl, en)| {
+                let (pl_lits, pl_phs) = parse_template(pl);
+                let (en_lits, en_phs) = parse_template(en);
+                let mut pat = String::from("(?s)^");
+                for (i, l) in pl_lits.iter().enumerate() {
+                    pat.push_str(&regex::escape(l));
+                    if i < pl_phs.len() {
+                        pat.push_str("(.*?)");
+                    }
+                }
+                pat.push('$');
+                regex::Regex::new(&pat).ok().map(|re| Compiled { re, pl_phs, en_lits, en_phs })
+            })
+            .collect()
+    })
+}
+
+/// Tłumaczy komunikat (zapisany po polsku) na język sesji.
+pub fn tr(msg: &str) -> String {
+    if is_polish() {
+        return msg.to_string();
+    }
+    for c in compiled() {
+        let Some(caps) = c.re.captures(msg) else { continue };
+        let value_of = |ph: &Ph| -> String {
+            let idx = c.pl_phs.iter().position(|p| match (p, ph) {
+                (Ph::Named(a), Ph::Named(b)) => a == b,
+                (Ph::Pos(a), Ph::Pos(b)) => a == b,
+                _ => false,
+            });
+            idx.and_then(|i| caps.get(i + 1)).map(|m| m.as_str().to_string()).unwrap_or_default()
+        };
+        let mut out = String::new();
+        for (i, l) in c.en_lits.iter().enumerate() {
+            out.push_str(l);
+            if let Some(ph) = c.en_phs.get(i) {
+                out.push_str(&value_of(ph));
+            }
+        }
+        return out;
+    }
+    msg.to_string()
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1238,7 +1442,7 @@ impl Cx {
         lock(&self.out).write(b);
     }
     fn err_line(&self, s: &str) {
-        lock(&self.err).write(format!("{s}\n").as_bytes());
+        lock(&self.err).write(format!("{}\n", tr(s)).as_bytes());
     }
 }
 
@@ -1251,6 +1455,18 @@ struct Inner {
     epoch: AtomicUsize,
     pending: AtomicUsize,
     at_line_start: Arc<AtomicBool>,
+    editor: Mutex<Editor>,
+}
+
+/// Stan edytora linii poleceń (wpisywanie, kursor, historia).
+#[derive(Default)]
+struct Editor {
+    buf: Vec<char>,
+    pos: usize,
+    hist_idx: Option<usize>,
+    saved: Vec<char>,
+    esc: String,
+    last_cr: bool,
 }
 
 impl Inner {
@@ -1354,7 +1570,7 @@ impl Inner {
         let list = match tokenize(line).and_then(parse) {
             Ok(l) => l,
             Err(e) => {
-                self.say(&format!("{e}\n"));
+                self.say(&format!("{}\n", tr(&e)));
                 return String::new();
             }
         };
@@ -1409,7 +1625,7 @@ impl Inner {
         let list = match tokenize(line).and_then(parse) {
             Ok(l) => l,
             Err(e) => {
-                self.say(&format!("{e}\n"));
+                self.say(&format!("{}\n", tr(&e)));
                 let mut st = lock(&self.st);
                 st.last_ok = false;
                 st.last_code = 1;
@@ -1873,6 +2089,25 @@ static SORT_SPEC: Spec = Spec {
 static UNIQ_SPEC: Spec = Spec { flags: &[("count", 'c')], vals: &[], shorts: &[('c', 'c')], vshorts: &[], numeric: false };
 static TEE_SPEC: Spec = Spec { flags: &[("append", 'a')], vals: &[("filepath", 'p')], shorts: &[('a', 'a')], vshorts: &[], numeric: false };
 
+const HELP_TEXT_EN: &str = "\
+rTERM - built-in shell (builtin mode)
+
+Navigation:   cd [-|~|path]   pwd   ls/dir/gci [-a] [-R] [-Name] [path...]
+Files:        cat/type/gc [-n] [-Head N] [-Tail N]   head/tail [-n N]   touch   mkdir/md
+              new-item [-ItemType d|f] [-Value text]   rm/del/rd [-r] [-f]   cp/copy [-r]   mv/move/ren
+Text:         echo   grep/sls [-i] [-v] [-n] [-c] [-r] [-F] pattern [files]   wc [-l -w -c]   sort [-r -u -n]
+              uniq [-c]   tee [-a] file
+Environment:  env/printenv [NAME]   set NAME=VALUE   export NAME=VALUE   unset NAME
+              $env:NAME = 'value'    $variable = 'value'    $?  $PWD  $HOME  $LASTEXITCODE
+Other:        which/gcm NAME   history [-c]   date   sleep SECONDS   clear/cls   help   exit
+
+Syntax:       'text'  \"text with $variable and $(command)\"  `char (escape)  ~  *.txt  ?
+              a | b     a && b     a || b     a ; b     > file   >> file   < file   2> file   2>&1   & program
+Keys:         Tab (completion)   Up/Down arrows (history)   Ctrl+C (interrupt)   Ctrl+D (end of program input)
+External programs run through pipes (no terminal); run full-screen/interactive programs
+in the PS / CMD / WSL tabs.
+";
+
 const HELP_TEXT: &str = "\
 rTERM - wbudowana powłoka (tryb builtin)
 
@@ -2039,7 +2274,7 @@ impl Inner {
             "true" => 0,
             "false" => 1,
             "help" => {
-                cx.out_str(HELP_TEXT);
+                cx.out_str(if is_polish() { HELP_TEXT } else { HELP_TEXT_EN });
                 0
             }
             _ => {
@@ -2495,7 +2730,7 @@ impl Inner {
                 }
                 let r = if recurse { fs::remove_dir_all(&path) } else { fs::remove_dir(&path) };
                 if let Err(e) = r {
-                    let hint = if !recurse { " (dla niepustego katalogu użyj -r)" } else { "" };
+                    let hint = if !recurse { tr(" (dla niepustego katalogu użyj -r)") } else { String::new() };
                     cx.err_line(&format!("{name}: nie można usunąć '{t}': {e}{hint}"));
                     code = 1;
                 }
@@ -2689,7 +2924,7 @@ impl Inner {
         for n in &p.pos {
             let mut found = false;
             if canon_builtin(&n.to_lowercase()).is_some() {
-                cx.out_str(&format!("{n}: polecenie wbudowane\n"));
+                cx.out_str(&format!("{}\n", tr(&format!("{n}: polecenie wbudowane"))));
                 found = true;
             }
             if let Some(path) = find_executable(n, &cwd, &path_var, &pathext, &home) {
@@ -3178,7 +3413,6 @@ impl Inner {
     }
 
     fn process_line(&self, line: &str) -> bool {
-        self.say(&format!("{line}\n"));
         let t = line.trim();
         let mut exit = false;
         if !t.is_empty() {
@@ -3195,8 +3429,27 @@ impl Inner {
         }
         if !exit {
             self.say_prompt();
+            // tekst wpisany w trakcie działania polecenia (type-ahead)
+            let ed = lock(&self.editor);
+            if !ed.buf.is_empty() {
+                let typed: String = ed.buf.iter().collect();
+                drop(ed);
+                self.say(&typed);
+            }
         }
         exit
+    }
+
+    /// Przerysowuje linię poleceń: prompt + zawartość bufora + pozycja kursora.
+    fn draw_line(&self, ed: &Editor) {
+        let prompt = lock(&self.st).prompt();
+        let mut s = format!("\r\x1b[2K{prompt}");
+        s.extend(ed.buf.iter());
+        let back = ed.buf.len() - ed.pos;
+        if back > 0 {
+            s.push_str(&format!("\x1b[{back}D"));
+        }
+        self.say(&s);
     }
 
     /// Zwraca (nowa linia, lista opcji do wyświetlenia).
@@ -3350,7 +3603,6 @@ enum Msg {
 pub struct Handle {
     inner: Arc<Inner>,
     tx: Mutex<Sender<Msg>>,
-    line_buf: Mutex<String>,
 }
 
 impl Handle {
@@ -3374,9 +3626,14 @@ impl Handle {
             epoch: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
             at_line_start,
+            editor: Mutex::new(Editor::default()),
         });
         let (tx, rx) = mpsc::channel::<Msg>();
-        inner.say("rTERM Rust Shell\nWpisz 'help', aby zobaczyć dostępne polecenia.\n");
+        if is_polish() {
+            inner.say("rTERM Rust Shell\r\nWpisz 'help', aby zobaczyć dostępne polecenia.\r\n");
+        } else {
+            inner.say("rTERM Rust Shell\r\nType 'help' to see the available commands.\r\n");
+        }
         inner.say_prompt();
         let worker = inner.clone();
         thread::spawn(move || {
@@ -3395,55 +3652,244 @@ impl Handle {
                 }
             }
         });
-        Handle { inner, tx: Mutex::new(tx), line_buf: Mutex::new(String::new()) }
+        Handle { inner, tx: Mutex::new(tx) }
     }
 
-    /// Dane wpisane przez użytkownika. Kompletne linie (zakończone `\n`) są
-    /// wykonywane lub - gdy działa program - przekazywane na jego stdin.
-    /// `\x03` = Ctrl+C, `\x04` = Ctrl+D.
+    /// Surowe wejście z klawiatury (jak z terminala): znaki, `\r`/`\n` = Enter,
+    /// `\x7f` = Backspace, `\t` = Tab, sekwencje ESC (strzałki, Home, End, Del),
+    /// `\x03` = Ctrl+C, `\x04` = Ctrl+D. Linia jest edytowana i echo-wana tutaj.
     pub fn input(&self, data: &str) {
-        let mut lines: Vec<String> = Vec::new();
-        let mut intr = false;
-        let mut eof = false;
+        let mut ed = lock(&self.inner.editor);
+        for ch in data.chars() {
+            if !ed.esc.is_empty() {
+                ed.esc.push(ch);
+                let n = ed.esc.chars().count();
+                let done = if n == 2 {
+                    ch != '[' && ch != 'O'
+                } else if ed.esc.starts_with("\x1b[") {
+                    ('@'..='~').contains(&ch)
+                } else {
+                    true
+                };
+                if done {
+                    let seq = std::mem::take(&mut ed.esc);
+                    self.on_seq(&mut ed, &seq);
+                }
+                continue;
+            }
+            if ch == '\x1b' {
+                ed.esc.push(ch);
+                continue;
+            }
+            self.on_char(&mut ed, ch);
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.inner.pending.load(Ordering::SeqCst) > 0
+    }
+
+    fn enter(&self, ed: &mut Editor) {
+        self.inner.say("\r\n");
+        let line: String = ed.buf.drain(..).collect();
+        ed.pos = 0;
+        ed.hist_idx = None;
         {
-            let mut buf = lock(&self.line_buf);
-            for ch in data.chars() {
-                match ch {
-                    '\x03' => {
-                        intr = true;
-                        buf.clear();
-                    }
-                    '\x04' => eof = true,
-                    '\n' => {
-                        let l = std::mem::take(&mut *buf);
-                        lines.push(l.trim_end_matches('\r').to_string());
-                    }
-                    c => buf.push(c),
+            let mut g = lock(&self.inner.child_stdin);
+            if let Some(si) = g.as_mut() {
+                let _ = si.write_all(format!("{line}\n").as_bytes());
+                let _ = si.flush();
+                return;
+            }
+        }
+        self.inner.pending.fetch_add(1, Ordering::SeqCst);
+        let ep = self.inner.epoch.load(Ordering::SeqCst);
+        if lock(&self.tx).send(Msg::Line(line, ep)).is_err() {
+            self.inner.pending.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn on_char(&self, ed: &mut Editor, ch: char) {
+        let inner = &self.inner;
+        match ch {
+            '\r' => {
+                ed.last_cr = true;
+                self.enter(ed);
+                return;
+            }
+            '\n' => {
+                if ed.last_cr {
+                    ed.last_cr = false;
+                } else {
+                    self.enter(ed);
+                }
+                return;
+            }
+            _ => ed.last_cr = false,
+        }
+        let busy = self.busy();
+        match ch {
+            '\x03' => {
+                ed.buf.clear();
+                ed.pos = 0;
+                ed.hist_idx = None;
+                if busy {
+                    self.interrupt();
+                } else {
+                    inner.say("^C\r\n");
+                    inner.say_prompt();
                 }
             }
-        }
-        if intr {
-            self.interrupt();
-        }
-        if eof {
-            *lock(&self.inner.child_stdin) = None;
-        }
-        for l in lines {
-            {
-                let mut g = lock(&self.inner.child_stdin);
-                if let Some(si) = g.as_mut() {
-                    self.inner.say(&format!("{l}\n"));
-                    let _ = si.write_all(format!("{l}\n").as_bytes());
-                    let _ = si.flush();
-                    continue;
+            '\x04' => {
+                *lock(&inner.child_stdin) = None;
+            }
+            '\x7f' | '\x08' => {
+                if ed.pos > 0 {
+                    let at_end = ed.pos == ed.buf.len();
+                    ed.pos -= 1;
+                    ed.buf.remove(ed.pos);
+                    if busy || at_end {
+                        inner.say("\x08 \x08");
+                    } else {
+                        inner.draw_line(ed);
+                    }
                 }
             }
-            self.inner.pending.fetch_add(1, Ordering::SeqCst);
-            let ep = self.inner.epoch.load(Ordering::SeqCst);
-            if lock(&self.tx).send(Msg::Line(l, ep)).is_err() {
-                self.inner.pending.fetch_sub(1, Ordering::SeqCst);
+            '\t' if !busy => self.tab_complete(ed),
+            '\x0c' if !busy => {
+                inner.say("\x1b[2J\x1b[H");
+                inner.draw_line(ed);
             }
+            '\x01' if !busy => self.move_to(ed, 0),
+            '\x05' if !busy => self.move_to(ed, ed.buf.len()),
+            '\x02' if !busy => self.move_to(ed, ed.pos.saturating_sub(1)),
+            '\x06' if !busy => self.move_to(ed, (ed.pos + 1).min(ed.buf.len())),
+            '\x15' if !busy => {
+                ed.buf.drain(..ed.pos);
+                ed.pos = 0;
+                inner.draw_line(ed);
+            }
+            '\x0b' if !busy => {
+                ed.buf.truncate(ed.pos);
+                inner.draw_line(ed);
+            }
+            '\x17' if !busy => {
+                let mut start = ed.pos;
+                while start > 0 && ed.buf[start - 1].is_whitespace() {
+                    start -= 1;
+                }
+                while start > 0 && !ed.buf[start - 1].is_whitespace() {
+                    start -= 1;
+                }
+                ed.buf.drain(start..ed.pos);
+                ed.pos = start;
+                inner.draw_line(ed);
+            }
+            c if c >= ' ' && c != '\x7f' => {
+                let at_end = ed.pos == ed.buf.len();
+                ed.buf.insert(ed.pos, c);
+                ed.pos += 1;
+                if busy || at_end {
+                    inner.say(&c.to_string());
+                } else {
+                    inner.draw_line(ed);
+                }
+            }
+            _ => {}
         }
+    }
+
+    fn move_to(&self, ed: &mut Editor, pos: usize) {
+        ed.pos = pos.min(ed.buf.len());
+        self.inner.draw_line(ed);
+    }
+
+    fn on_seq(&self, ed: &mut Editor, seq: &str) {
+        if self.busy() {
+            return;
+        }
+        let inner = &self.inner;
+        match seq {
+            "\x1b[A" | "\x1bOA" => {
+                let n = lock(&inner.st).history.len();
+                if n == 0 {
+                    return;
+                }
+                let idx = match ed.hist_idx {
+                    None => {
+                        ed.saved = ed.buf.clone();
+                        n - 1
+                    }
+                    Some(i) => i.saturating_sub(1),
+                };
+                ed.hist_idx = Some(idx);
+                let line = lock(&inner.st).history.get(idx).cloned().unwrap_or_default();
+                ed.buf = line.chars().collect();
+                ed.pos = ed.buf.len();
+                inner.draw_line(ed);
+            }
+            "\x1b[B" | "\x1bOB" => {
+                if let Some(i) = ed.hist_idx {
+                    let n = lock(&inner.st).history.len();
+                    if i + 1 < n {
+                        ed.hist_idx = Some(i + 1);
+                        let line = lock(&inner.st).history.get(i + 1).cloned().unwrap_or_default();
+                        ed.buf = line.chars().collect();
+                    } else {
+                        ed.hist_idx = None;
+                        ed.buf = ed.saved.clone();
+                    }
+                    ed.pos = ed.buf.len();
+                    inner.draw_line(ed);
+                }
+            }
+            "\x1b[C" | "\x1bOC" => self.move_to(ed, (ed.pos + 1).min(ed.buf.len())),
+            "\x1b[D" | "\x1bOD" => self.move_to(ed, ed.pos.saturating_sub(1)),
+            "\x1b[H" | "\x1bOH" | "\x1b[1~" => self.move_to(ed, 0),
+            "\x1b[F" | "\x1bOF" | "\x1b[4~" => self.move_to(ed, ed.buf.len()),
+            "\x1b[3~" => {
+                if ed.pos < ed.buf.len() {
+                    ed.buf.remove(ed.pos);
+                    inner.draw_line(ed);
+                }
+            }
+            "\x1b[1;5C" => {
+                let mut p = ed.pos;
+                while p < ed.buf.len() && !ed.buf[p].is_whitespace() {
+                    p += 1;
+                }
+                while p < ed.buf.len() && ed.buf[p].is_whitespace() {
+                    p += 1;
+                }
+                self.move_to(ed, p);
+            }
+            "\x1b[1;5D" => {
+                let mut p = ed.pos;
+                while p > 0 && ed.buf[p - 1].is_whitespace() {
+                    p -= 1;
+                }
+                while p > 0 && !ed.buf[p - 1].is_whitespace() {
+                    p -= 1;
+                }
+                self.move_to(ed, p);
+            }
+            _ => {}
+        }
+    }
+
+    fn tab_complete(&self, ed: &mut Editor) {
+        let inner = &self.inner;
+        ed.pos = ed.buf.len();
+        let line: String = ed.buf.iter().collect();
+        let (new_line, options) = inner.complete(&line);
+        if !options.is_empty() {
+            inner.say(&format!("\r\n{}\r\n", options.join("  ")));
+        }
+        if new_line != line {
+            ed.buf = new_line.chars().collect();
+            ed.pos = ed.buf.len();
+        }
+        inner.draw_line(ed);
     }
 
     /// Ctrl+C: przerywa działające polecenie i odrzuca zakolejkowane.
@@ -3643,7 +4089,7 @@ mod tests {
         assert!(o.contains("b\n"), "{o}");
         assert!(o.contains("out\n") && o.contains("err\n"), "{o}");
         assert!(o.contains("3\n"));
-        assert!(o.contains("nie jest rozpoznawany"));
+        assert!(o.contains("nie jest rozpoznawany") || o.contains("is not recognized"));
         assert!(o.ends_with("False\n"), "{o}");
     }
 
@@ -3735,9 +4181,9 @@ mod tests {
         fs::write(d.join("full/x"), "x").unwrap();
         let ds = d.display().to_string();
         let o = run(&[&format!("cd '{ds}'"), "rm full", "rm -r full", "rm -f nothere", "rm nothere", "rm -WhatIf full", "cd full", "rm ..\\full"]);
-        assert!(o.contains("użyj -r") || o.contains("not empty") || o.contains("niepustego"), "{o}");
+        assert!(o.contains("użyj -r") || o.contains("use -r") || o.contains("not empty") || o.contains("niepustego"), "{o}");
         assert!(!d.join("full").exists() || cfg!(windows));
-        assert!(o.contains("nieznany parametr"), "{o}");
+        assert!(o.contains("nieznany parametr") || o.contains("unknown parameter"), "{o}");
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -3782,7 +4228,7 @@ mod tests {
     fn help_and_which() {
         let o = run(&["help", "which ls", "which"]);
         assert!(o.contains("rTERM"), "{o}");
-        assert!(o.contains("polecenie wbudowane"));
+        assert!(o.contains("polecenie wbudowane") || o.contains("builtin command"));
     }
 
     #[test]
@@ -3793,5 +4239,75 @@ mod tests {
         assert!(o.contains("hello\n"), "{o}");
         assert!(o.contains("a.txt\n") && o.contains("dd\n"), "{o}");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn line_editor_keys() {
+        let (h, out, _) = session();
+        wait(&h);
+        // backspace
+        h.input("echoo\x7f hi\r");
+        wait(&h);
+        assert!(out.lock().unwrap().contains("hi\n"), "{}", out.lock().unwrap());
+        out.lock().unwrap().clear();
+        // historia: strzałka w górę ponawia poprzednie polecenie
+        h.input("\x1b[A\r");
+        wait(&h);
+        assert!(out.lock().unwrap().contains("hi\n"), "{}", out.lock().unwrap());
+        out.lock().unwrap().clear();
+        // kursor w lewo i wstawianie: "echo ac" -> "echo abc"
+        h.input("echo ac\x1b[Db\r");
+        wait(&h);
+        assert!(out.lock().unwrap().contains("abc\n"), "{}", out.lock().unwrap());
+        out.lock().unwrap().clear();
+        // Delete i Home
+        h.input("xecho zz\x1b[H\x1b[3~\r");
+        wait(&h);
+        assert!(out.lock().unwrap().contains("zz\n"), "{}", out.lock().unwrap());
+        out.lock().unwrap().clear();
+        // Ctrl+C na pustym promptcie
+        h.input("abc\x03");
+        thread::sleep(Duration::from_millis(50));
+        assert!(out.lock().unwrap().contains("^C\r\n"));
+        out.lock().unwrap().clear();
+        h.input("echo ok\r");
+        wait(&h);
+        assert!(out.lock().unwrap().contains("ok\n"));
+    }
+
+    #[test]
+    fn tab_completes_inline() {
+        let d = tmp();
+        fs::write(d.join("zzunique_file.txt"), "hello\n").unwrap();
+        let (h, out, _) = session();
+        wait(&h);
+        h.input(&format!("cd '{}'\r", d.display()));
+        wait(&h);
+        out.lock().unwrap().clear();
+        h.input("cat zzun\t\r");
+        wait(&h);
+        assert!(out.lock().unwrap().contains("hello\n"), "{}", out.lock().unwrap());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn message_translation() {
+        set_lang("en");
+        assert_eq!(tr("ls: nie można uzyskać dostępu do 'x': No such file"), "ls: cannot access 'x': No such file");
+        assert_eq!(tr("cd: nie znaleziono katalogu: /tmp/a"), "cd: directory not found: /tmp/a");
+        assert_eq!(tr("cd: '/x' nie jest katalogiem"), "cd: '/x' is not a directory");
+        assert_eq!(
+            tr("foo: Termin 'foo' nie jest rozpoznawany jako nazwa polecenia, funkcji, pliku skryptu lub programu wykonywalnego."),
+            "foo: The term 'foo' is not recognized as the name of a cmdlet, function, script file, or executable program."
+        );
+        let hint = tr(" (dla niepustego katalogu użyj -r)");
+        assert_eq!(tr(&format!("rm: nie można usunąć 'd': boom{hint}")), "rm: cannot remove 'd': boom (use -r for a non-empty directory)");
+        assert_eq!(tr("nieznana wiadomość"), "nieznana wiadomość");
+        set_lang("pl-PL");
+        assert_eq!(tr("cd: brak poprzedniego katalogu"), "cd: brak poprzedniego katalogu");
+        set_lang("en");
+        let o = run(&["cd /definitely/not/here", "help"]);
+        assert!(o.contains("directory not found"), "{o}");
+        assert!(o.contains("built-in shell"), "{o}");
     }
 }
