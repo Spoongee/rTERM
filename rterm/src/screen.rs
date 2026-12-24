@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum Color {
     #[default]
     Default,
@@ -13,7 +13,7 @@ pub enum Color {
     Rgb(u8, u8, u8),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Style {
     pub fg: Color,
     pub bg: Color,
@@ -38,7 +38,7 @@ impl Cell {
 }
 
 /// Fragment linii o jednolitym stylu (jednostka renderowania).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Run {
     pub text: String,
     pub style: Style,
@@ -150,6 +150,10 @@ impl Screen {
 
     pub fn is_alt(&self) -> bool {
         self.alt
+    }
+
+    pub fn cursor_row(&self) -> usize {
+        self.r
     }
 
     /// Numer linii kursora liczony od początku historii.

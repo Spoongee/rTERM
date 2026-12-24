@@ -1048,6 +1048,16 @@ fn style_css(st: &Style) -> String {
     s
 }
 
+/// Klucz wiersza: zmienia się tylko, gdy zmieni się jego zawartość, dzięki czemu
+/// przy każdym odświeżeniu przerysowywane są wyłącznie zmienione wiersze.
+fn row_key(idx: usize, runs: &[Run]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    idx.hash(&mut h);
+    runs.hash(&mut h);
+    h.finish()
+}
+
 fn runs_view(runs: &[Run]) -> impl IntoView + use<> {
     runs.iter()
         .map(|r| {
@@ -1104,27 +1114,30 @@ fn PaneView(term: Term, tab: Tab, pane_key: u32) -> impl IntoView {
         }
     });
 
-    // podążanie za kursorem przy nowym wyjściu
+    // podążanie za kursorem przy nowym wyjściu (ustawiane tuż przed malowaniem klatki)
     Effect::new(move |_| {
         pane.version.track();
         if stick.get_value() {
-            set_timeout(
-                move || {
-                    let Some(v) = vp.get_untracked() else { return };
-                    let s = term.settings.get_untracked();
-                    let max = (v.scroll_height() - v.client_height()).max(0);
-                    let (alt, cur) = pane.screen.with_value(|sc| (sc.is_alt(), sc.cursor_line()));
-                    let target = if alt {
-                        max
-                    } else {
-                        let pad = s.padding as f64;
-                        let bottom = (cur as f64 + 1.0) * line_px(&s) + pad;
-                        ((bottom - v.client_height() as f64 + pad).ceil() as i32).clamp(0, max)
-                    };
+            request_animation_frame(move || {
+                let Some(v) = vp.get_untracked() else { return };
+                let s = term.settings.get_untracked();
+                let max = (v.scroll_height() - v.client_height()).max(0);
+                let (alt, cur_line, cur_row) = pane.screen.with_value(|sc| (sc.is_alt(), sc.cursor_line(), sc.cursor_row()));
+                let target = if alt {
+                    max
+                } else {
+                    let lh = line_px(&s);
+                    let pad = s.padding as f64;
+                    // góra siatki ekranu (tuż pod historią) i dolna krawędź linii kursora
+                    let grid_top = (cur_line - cur_row) as f64 * lh;
+                    let cursor_bottom = (cur_line as f64 + 1.0) * lh + 2.0 * pad;
+                    let needed = cursor_bottom - v.client_height() as f64;
+                    (grid_top.max(needed).ceil() as i32).clamp(0, max)
+                };
+                if v.scroll_top() != target {
                     v.set_scroll_top(target);
-                },
-                Duration::from_millis(0),
-            );
+                }
+            });
         }
     });
 
@@ -1205,11 +1218,21 @@ fn PaneView(term: Term, tab: Tab, pane_key: u32) -> impl IntoView {
                         view! { <div class="ln">{runs_view(&line)}</div> }
                     }
                 />
-                {move || {
-                    pane.version.track();
-                    let lines = pane.screen.with_value(|s| s.viewport(true));
-                    lines.into_iter().map(|l| view! { <div class="ln">{runs_view(&l)}</div> }).collect_view()
-                }}
+                <For
+                    each=move || {
+                        pane.version.track();
+                        pane.screen
+                            .with_value(|s| s.viewport(true))
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, l)| (row_key(i, &l), l))
+                            .collect::<Vec<_>>()
+                    }
+                    key=|e: &(u64, Vec<Run>)| e.0
+                    children=move |(_, line): (u64, Vec<Run>)| {
+                        view! { <div class="ln">{runs_view(&line)}</div> }
+                    }
+                />
             </div>
             <textarea
                 class="term-input"

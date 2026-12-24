@@ -141,6 +141,17 @@ const MESSAGES: &[(&str, &str)] = &[
     ("{name}: {f}: jest katalogiem (użyj -r)", "{name}: {f}: is a directory (use -r)"),
     ("{name}: {f}: jest katalogiem", "{name}: {f}: is a directory"),
     ("{name}: brak danych wejściowych (użyj potoku)", "{name}: no input data (use a pipe)"),
+    ("{name}: nie można znaleźć procesu '{x}'", "{name}: cannot find a process '{x}'"),
+    ("{name}: nie można pobrać listy procesów: {e}", "{name}: cannot list processes: {e}"),
+    ("{name}: nie można zatrzymać procesu '{x}' ({pid}): {e}", "{name}: cannot stop process '{x}' ({pid}): {e}"),
+    ("{name}: odmowa zatrzymania procesu rterm ({pid})", "{name}: refusing to stop the rterm process itself ({pid})"),
+    ("{name}: brak parametru -Uri", "{name}: missing -Uri parameter"),
+    ("{name}: błąd HTTP {code} {text}", "{name}: HTTP error {code} {text}"),
+    ("{name}: błąd połączenia: {e}", "{name}: connection error: {e}"),
+    ("{name}: nieprawidłowy nagłówek '{h}' (użyj 'Nazwa: wartość')", "{name}: invalid header '{h}' (use 'Name: value')"),
+    ("{name}: nie można zapisać '{f}': {e}", "{name}: cannot write '{f}': {e}"),
+    ("{name}: nie można zinterpretować '{s}' jako liczby", "{name}: cannot parse '{s}' as a number"),
+    ("{name}: nieprawidłowy parametr -PathType '{s}' (Any, Container lub Leaf)", "{name}: invalid -PathType '{s}' (Any, Container or Leaf)"),
 ];
 
 enum Ph {
@@ -1237,6 +1248,15 @@ fn canon_builtin(lname: &str) -> Option<&'static str> {
         "sort" | "sort-object" => "sort",
         "uniq" => "uniq",
         "tee" | "tee-object" => "tee",
+        "test-path" => "test-path",
+        "join-path" => "join-path",
+        "split-path" => "split-path",
+        "get-process" | "gps" => "get-process",
+        "stop-process" | "spps" => "stop-process",
+        "ps" if cfg!(windows) => "get-process",
+        "kill" if cfg!(windows) => "stop-process",
+        "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" => "web",
+        "measure-object" | "measure" => "measure",
         "true" => "true",
         "false" => "false",
         "help" | "get-help" => "help",
@@ -1251,6 +1271,8 @@ const BUILTIN_NAMES: &[&str] = &[
     "unset", "history", "date", "get-date", "sleep", "start-sleep", "grep", "sls", "select-string", "wc", "sort",
     "uniq", "tee", "true", "false", "help", "get-childitem", "get-content", "get-location", "set-location",
     "write-output", "write-host", "get-command", "get-history", "clear-host", "sort-object", "tee-object", "quit",
+    "test-path", "join-path", "split-path", "get-process", "gps", "stop-process", "spps", "invoke-webrequest", "iwr",
+    "invoke-restmethod", "irm", "measure-object", "measure",
 ];
 
 // ---------------------------------------------------------------------------
@@ -2099,6 +2121,9 @@ Text:         echo   grep/sls [-i] [-v] [-n] [-c] [-r] [-F] pattern [files]   wc
               uniq [-c]   tee [-a] file
 Environment:  env/printenv [NAME]   set NAME=VALUE   export NAME=VALUE   unset NAME
               $env:NAME = 'value'    $variable = 'value'    $?  $PWD  $HOME  $LASTEXITCODE
+Paths:        test-path PATH [-PathType Container|Leaf]   join-path A B...   split-path PATH [-Leaf|-Parent|-Extension|-LeafBase|-Qualifier]
+System:       get-process [NAME|-Id N]   stop-process NAME|-Id N [-Force]   measure-object [-Sum -Average -Maximum -Minimum -Line -Word -Character]
+Web:          invoke-webrequest/iwr/irm URL [-OutFile F] [-Method M] [-Body TEXT] [-H 'Name: value'] [-i]
 Other:        which/gcm NAME   history [-c]   date   sleep SECONDS   clear/cls   help   exit
 
 Syntax:       'text'  \"text with $variable and $(command)\"  `char (escape)  ~  *.txt  ?
@@ -2118,6 +2143,9 @@ Tekst:        echo   grep/sls [-i] [-v] [-n] [-c] [-r] [-F] wzorzec [pliki]   wc
               uniq [-c]   tee [-a] plik
 Środowisko:   env/printenv [NAZWA]   set NAZWA=WARTOŚĆ   export NAZWA=WARTOŚĆ   unset NAZWA
               $env:NAZWA = 'wartość'    $zmienna = 'wartość'    $?  $PWD  $HOME  $LASTEXITCODE
+Ścieżki:      test-path ŚCIEŻKA [-PathType Container|Leaf]   join-path A B...   split-path ŚCIEŻKA [-Leaf|-Parent|-Extension|-LeafBase|-Qualifier]
+System:       get-process [NAZWA|-Id N]   stop-process NAZWA|-Id N [-Force]   measure-object [-Sum -Average -Maximum -Minimum -Line -Word -Character]
+Sieć:        invoke-webrequest/iwr/irm URL [-OutFile F] [-Method M] [-Body TEKST] [-H 'Nazwa: wartość'] [-i]
 Inne:         which/gcm NAZWA   history [-c]   date   sleep SEKUNDY   clear/cls   help   exit
 
 Składnia:     'tekst'  \"tekst z $zmienną i $(polecenie)\"  `znak (escape)  ~  *.txt  ?
@@ -2227,7 +2255,7 @@ impl Inner {
                 0
             }
             "clear" => {
-                cx.out_str("\x1b[2J\x1b[H");
+                cx.out_str("\x1b[H\x1b[2J\x1b[3J");
                 self.at_line_start.store(true, Ordering::SeqCst);
                 0
             }
@@ -2271,6 +2299,13 @@ impl Inner {
             "sort" => self.cmd_sort(name, args, cx),
             "uniq" => self.cmd_uniq(name, args, cx),
             "tee" => self.cmd_tee(name, args, cx),
+            "test-path" => self.cmd_test_path(name, args, cx),
+            "join-path" => self.cmd_join_path(name, args, cx),
+            "split-path" => self.cmd_split_path(name, args, cx),
+            "get-process" => self.cmd_get_process(name, args, cx),
+            "stop-process" => self.cmd_stop_process(name, args, cx),
+            "web" => self.cmd_web(name, args, cx),
+            "measure" => self.cmd_measure(name, args, cx),
             "true" => 0,
             "false" => 1,
             "help" => {
@@ -3390,6 +3425,620 @@ impl Inner {
     }
 }
 
+
+static TESTPATH_SPEC: Spec = Spec {
+    flags: &[],
+    vals: &[("path", 'p'), ("literalpath", 'p'), ("pathtype", 't')],
+    shorts: &[],
+    vshorts: &[],
+    numeric: false,
+};
+static SPLITPATH_SPEC: Spec = Spec {
+    flags: &[("parent", 'P'), ("leaf", 'l'), ("leafbase", 'b'), ("extension", 'e'), ("qualifier", 'q'), ("isabsolute", 'a'), ("resolve", 'r')],
+    vals: &[("path", 'p'), ("literalpath", 'p')],
+    shorts: &[],
+    vshorts: &[],
+    numeric: false,
+};
+static JOINPATH_SPEC: Spec = Spec {
+    flags: &[],
+    vals: &[("path", 'p'), ("childpath", 'c'), ("additionalchildpath", 'c')],
+    shorts: &[],
+    vshorts: &[],
+    numeric: false,
+};
+static GETPROC_SPEC: Spec = Spec { flags: &[], vals: &[("name", 'n'), ("id", 'i')], shorts: &[], vshorts: &[], numeric: false };
+static STOPPROC_SPEC: Spec = Spec {
+    flags: &[("force", 'f'), ("passthru", 'x')],
+    vals: &[("name", 'n'), ("id", 'i')],
+    shorts: &[('f', 'f'), ('9', 'f')],
+    vshorts: &[],
+    numeric: true,
+};
+static WEB_SPEC: Spec = Spec {
+    flags: &[("usebasicparsing", 'x'), ("includeheaders", 'i'), ("skipcertificatecheck", 'x'), ("allowunencryptedauthentication", 'x')],
+    vals: &[
+        ("uri", 'u'),
+        ("method", 'm'),
+        ("outfile", 'o'),
+        ("body", 'b'),
+        ("contenttype", 'c'),
+        ("useragent", 'a'),
+        ("timeoutsec", 't'),
+        ("header", 'h'),
+    ],
+    shorts: &[('i', 'i')],
+    vshorts: &[('H', 'h'), ('X', 'm'), ('o', 'o'), ('d', 'b')],
+    numeric: false,
+};
+static MEASURE_SPEC: Spec = Spec {
+    flags: &[("line", 'L'), ("word", 'W'), ("character", 'C'), ("sum", 'S'), ("average", 'A'), ("maximum", 'X'), ("minimum", 'N')],
+    vals: &[("property", 'p')],
+    shorts: &[],
+    vshorts: &[],
+    numeric: false,
+};
+
+struct Proc {
+    pid: u32,
+    name: String,
+    mem_kb: u64,
+}
+
+#[cfg(windows)]
+fn list_processes() -> Result<Vec<Proc>, String> {
+    use std::os::windows::process::CommandExt;
+    let out = Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let mut d = Decoder::default();
+    let mut text = d.feed(&out.stdout);
+    text.push_str(&d.finish());
+    let mut v = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.trim().trim_matches('"').split("\",\"").collect();
+        if f.len() < 5 {
+            continue;
+        }
+        let Ok(pid) = f[1].trim().parse::<u32>() else { continue };
+        let name = f[0];
+        let name = if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") { &name[..name.len() - 4] } else { name };
+        let mem_kb: u64 = f[4].chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
+        v.push(Proc { pid, name: name.to_string(), mem_kb });
+    }
+    Ok(v)
+}
+
+#[cfg(unix)]
+fn list_processes() -> Result<Vec<Proc>, String> {
+    let mut v = Vec::new();
+    for e in fs::read_dir("/proc").map_err(|e| e.to_string())?.flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+        let name = fs::read_to_string(e.path().join("comm")).unwrap_or_default().trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let pages: u64 = fs::read_to_string(e.path().join("statm"))
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(1).and_then(|x| x.parse().ok()))
+            .unwrap_or(0);
+        v.push(Proc { pid, name, mem_kb: pages * 4 });
+    }
+    Ok(v)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn list_processes() -> Result<Vec<Proc>, String> {
+    Err("unsupported platform".into())
+}
+
+#[cfg(unix)]
+fn kill_pid(pid: u32) -> Result<(), String> {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: zwykłe wywołanie libc::kill dla jednego procesu.
+    let r = unsafe { kill(pid as i32, 9) };
+    if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error().to_string()) }
+}
+
+#[cfg(windows)]
+fn kill_pid(pid: u32) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let out = Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let mut d = Decoder::default();
+    let mut msg = d.feed(&out.stderr);
+    msg.push_str(&d.feed(&out.stdout));
+    msg.push_str(&d.finish());
+    Err(msg.trim().to_string())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn kill_pid(_pid: u32) -> Result<(), String> {
+    Err("unsupported platform".into())
+}
+
+fn name_matches(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    glob_match(&p, &n, true)
+}
+
+fn fmt_num(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 { format!("{}", v as i64) } else { format!("{v}") }
+}
+
+fn is_sep(c: char) -> bool {
+    c == '/' || c == '\\'
+}
+
+fn split_parent(p: &str) -> String {
+    let t = p.trim_end_matches(is_sep);
+    match t.rfind(is_sep) {
+        Some(i) => {
+            let par = &t[..i];
+            let sepch = &t[i..=i];
+            if par.is_empty() || par.ends_with(':') { format!("{par}{sepch}") } else { par.to_string() }
+        }
+        None => String::new(),
+    }
+}
+
+fn split_leaf(p: &str) -> String {
+    let t = p.trim_end_matches(is_sep);
+    match t.rfind(is_sep) {
+        Some(i) => t[i + 1..].to_string(),
+        None => {
+            let b = t.as_bytes();
+            if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() { t[2..].to_string() } else { t.to_string() }
+        }
+    }
+}
+
+/// Wybiera adres proxy dla `url` na podstawie zmiennych sesji (HTTPS_PROXY, HTTP_PROXY, NO_PROXY).
+fn proxy_for(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let https = url.starts_with("https://");
+    let host_port = url.split("://").nth(1)?.split('/').next()?;
+    let host_port = host_port.rsplit('@').next()?;
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next()?.trim_start_matches('[')
+    } else {
+        host_port.split(':').next()?
+    }
+    .to_ascii_lowercase();
+    let mut no_proxy = String::from("localhost,127.0.0.1,::1");
+    if let Some(n) = env("NO_PROXY").or_else(|| env("no_proxy")) {
+        no_proxy.push(',');
+        no_proxy.push_str(&n);
+    }
+    for entry in no_proxy.split(',').map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()) {
+        let e = entry.trim_start_matches("*.").trim_start_matches('.');
+        if entry == "*" || host == e || host.ends_with(&format!(".{e}")) {
+            return None;
+        }
+    }
+    let names: &[&str] = if https { &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] } else { &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] };
+    names.iter().find_map(|n| env(n)).filter(|v| !v.is_empty())
+}
+
+impl Inner {
+    fn cmd_test_path(&self, name: &str, args: &[String], cx: &mut Cx) -> i32 {
+        let p = match parse_args(args, &TESTPATH_SPEC) {
+            Ok(p) => p,
+            Err(e) => {
+                cx.err_line(&format!("{name}: {e}"));
+                return 2;
+            }
+        };
+        let mut targets = p.pos.clone();
+        targets.extend(p.vals('p'));
+        if targets.is_empty() {
+            cx.err_line(&format!("{name}: brak parametru -Path"));
+            return 1;
+        }
+        let kind = p.val('t').unwrap_or("Any").to_ascii_lowercase();
+        if !matches!(kind.as_str(), "any" | "container" | "leaf") {
+            cx.err_line(&format!("{name}: nieprawidłowy parametr -PathType '{}' (Any, Container lub Leaf)", p.val('t').unwrap_or("")));
+            return 1;
+        }
+        let (cwd, home) = {
+            let st = lock(&self.st);
+            (st.cwd.clone(), st.home())
+        };
+        let mut all = true;
+        for t in &targets {
+            let matches: Vec<PathBuf> = if t.contains('*') || t.contains('?') {
+                glob_expand(&cwd, &home, t).into_iter().map(|m| resolve_in(&cwd, &m, &home)).collect()
+            } else {
+                vec![resolve_in(&cwd, t, &home)]
+            };
+            let ok = matches.iter().any(|m| match fs::metadata(m) {
+                Ok(md) => match kind.as_str() {
+                    "container" => md.is_dir(),
+                    "leaf" => !md.is_dir(),
+                    _ => true,
+                },
+                Err(_) => false,
+            });
+            all &= ok;
+            cx.out_str(if ok { "True\n" } else { "False\n" });
+        }
+        if all { 0 } else { 1 }
+    }
+
+    fn cmd_join_path(&self, name: &str, args: &[String], cx: &mut Cx) -> i32 {
+        let p = match parse_args(args, &JOINPATH_SPEC) {
+            Ok(p) => p,
+            Err(e) => {
+                cx.err_line(&format!("{name}: {e}"));
+                return 2;
+            }
+        };
+        let mut parts: Vec<String> = p.vals('p');
+        parts.extend(p.pos.iter().cloned());
+        parts.extend(p.vals('c'));
+        if parts.len() < 2 {
+            cx.err_line(&format!("{name}: brak parametru -Path"));
+            return 1;
+        }
+        let sep = std::path::MAIN_SEPARATOR;
+        let mut acc = parts[0].clone();
+        for next in &parts[1..] {
+            let a = acc.trim_end_matches(is_sep).to_string();
+            let b = next.trim_start_matches(is_sep);
+            acc = format!("{a}{sep}{b}");
+        }
+        cx.out_str(&format!("{acc}\n"));
+        0
+    }
+
+    fn cmd_split_path(&self, name: &str, args: &[String], cx: &mut Cx) -> i32 {
+        let p = match parse_args(args, &SPLITPATH_SPEC) {
+            Ok(p) => p,
+            Err(e) => {
+                cx.err_line(&format!("{name}: {e}"));
+                return 2;
+            }
+        };
+        let mut targets = p.pos.clone();
+        targets.extend(p.vals('p'));
+        if targets.is_empty() {
+            cx.err_line(&format!("{name}: brak parametru -Path"));
+            return 1;
+        }
+        for t in &targets {
+            let t = if p.has('r') { self.resolve(t).display().to_string() } else { t.clone() };
+            let leaf = split_leaf(&t);
+            let out = if p.has('a') {
+                if Path::new(&t).is_absolute() { "True".to_string() } else { "False".to_string() }
+            } else if p.has('q') {
+                let b = t.as_bytes();
+                if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() { t[..2].to_string() } else { String::new() }
+            } else if p.has('l') {
+                leaf
+            } else if p.has('b') {
+                match leaf.rfind('.') {
+                    Some(i) if i > 0 => leaf[..i].to_string(),
+                    _ => leaf,
+                }
+            } else if p.has('e') {
+                match leaf.rfind('.') {
+                    Some(i) if i > 0 => leaf[i..].to_string(),
+                    _ => String::new(),
+                }
+            } else {
+                split_parent(&t)
+            };
+            cx.out_str(&format!("{out}\n"));
+        }
+        0
+    }
+
+    fn cmd_get_process(&self, name: &str, args: &[String], cx: &mut Cx) -> i32 {
+        let p = match parse_args(args, &GETPROC_SPEC) {
+            Ok(p) => p,
+            Err(e) => {
+                cx.err_line(&format!("{name}: {e}"));
+                return 2;
+            }
+        };
+        let procs = match list_processes() {
+            Ok(v) => v,
+            Err(e) => {
+                cx.err_line(&format!("{name}: nie można pobrać listy procesów: {e}"));
+                return 1;
+            }
+        };
+        let mut names = p.pos.clone();
+        names.extend(p.vals('n'));
+        let ids: Vec<u32> = p.vals('i').iter().filter_map(|s| s.parse().ok()).collect();
+        let mut code = 0;
+        let mut shown: Vec<&Proc> = Vec::new();
+        if names.is_empty() && ids.is_empty() {
+            shown.extend(procs.iter());
+        } else {
+            for n in &names {
+                let found: Vec<&Proc> = procs.iter().filter(|x| name_matches(n, &x.name)).collect();
+                if found.is_empty() {
+                    cx.err_line(&format!("{name}: nie można znaleźć procesu '{n}'"));
+                    code = 1;
+                }
+                shown.extend(found);
+            }
+            for id in &ids {
+                match procs.iter().find(|x| x.pid == *id) {
+                    Some(x) => shown.push(x),
+                    None => {
+                        cx.err_line(&format!("{name}: nie można znaleźć procesu '{id}'"));
+                        code = 1;
+                    }
+                }
+            }
+        }
+        shown.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.pid.cmp(&b.pid)));
+        shown.dedup_by_key(|x| x.pid);
+        if !shown.is_empty() {
+            let mut s = format!("\n{:>7} {:<28} {:>11}\n{:>7} {:<28} {:>11}\n", "Id", "ProcessName", "Memory(MB)", "--", "-----------", "----------");
+            for x in shown {
+                s.push_str(&format!("{:>7} {:<28} {:>11.1}\n", x.pid, x.name, x.mem_kb as f64 / 1024.0));
+            }
+            s.push('\n');
+            cx.out_str(&s);
+        }
+        code
+    }
+
+    fn cmd_stop_process(&self, name: &str, args: &[String], cx: &mut Cx) -> i32 {
+        let p = match parse_args(args, &STOPPROC_SPEC) {
+            Ok(p) => p,
+            Err(e) => {
+                cx.err_line(&format!("{name}: {e}"));
+                return 2;
+            }
+        };
+        let mut names: Vec<String> = p.vals('n');
+        let mut ids: Vec<u32> = p.vals('i').iter().filter_map(|s| s.parse().ok()).collect();
+        for a in &p.pos {
+            match a.parse::<u32>() {
+                Ok(n) => ids.push(n),
+                Err(_) => names.push(a.clone()),
+            }
+        }
+        if names.is_empty() && ids.is_empty() {
+            cx.err_line(&format!("{name}: brak operandu"));
+            return 1;
+        }
+        let procs = match list_processes() {
+            Ok(v) => v,
+            Err(e) => {
+                cx.err_line(&format!("{name}: nie można pobrać listy procesów: {e}"));
+                return 1;
+            }
+        };
+        let mut targets: Vec<(u32, String)> = Vec::new();
+        let mut code = 0;
+        for n in &names {
+            let found: Vec<&Proc> = procs.iter().filter(|x| name_matches(n, &x.name)).collect();
+            if found.is_empty() {
+                cx.err_line(&format!("{name}: nie można znaleźć procesu '{n}'"));
+                code = 1;
+            }
+            targets.extend(found.into_iter().map(|x| (x.pid, x.name.clone())));
+        }
+        for id in ids {
+            match procs.iter().find(|x| x.pid == id) {
+                Some(x) => targets.push((x.pid, x.name.clone())),
+                None => {
+                    cx.err_line(&format!("{name}: nie można znaleźć procesu '{id}'"));
+                    code = 1;
+                }
+            }
+        }
+        targets.sort();
+        targets.dedup();
+        let me = std::process::id();
+        for (pid, pname) in targets {
+            if pid == me {
+                cx.err_line(&format!("{name}: odmowa zatrzymania procesu rterm ({pid})"));
+                code = 1;
+                continue;
+            }
+            if let Err(e) = kill_pid(pid) {
+                cx.err_line(&format!("{name}: nie można zatrzymać procesu '{pname}' ({pid}): {e}"));
+                code = 1;
+            }
+        }
+        code
+    }
+
+    fn cmd_web(&self, name: &str, args: &[String], cx: &mut Cx) -> i32 {
+        let p = match parse_args(args, &WEB_SPEC) {
+            Ok(p) => p,
+            Err(e) => {
+                cx.err_line(&format!("{name}: {e}"));
+                return 2;
+            }
+        };
+        let Some(mut url) = p.val('u').map(|s| s.to_string()).or_else(|| p.pos.first().cloned()) else {
+            cx.err_line(&format!("{name}: brak parametru -Uri"));
+            return 1;
+        };
+        if !url.contains("://") {
+            url = format!("https://{url}");
+        }
+        let body = p.val('b').map(|s| s.to_string());
+        let method = p
+            .val('m')
+            .map(|m| m.to_ascii_uppercase())
+            .unwrap_or_else(|| if body.is_some() { "POST".to_string() } else { "GET".to_string() });
+        let timeout = p.val('t').and_then(|s| s.parse::<u64>().ok()).filter(|&n| n > 0).unwrap_or(100);
+        let mut builder = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(30))
+            .timeout_read(Duration::from_secs(timeout))
+            .timeout_write(Duration::from_secs(timeout))
+            .user_agent(p.val('a').unwrap_or("rterm"));
+        let proxy = {
+            let st = lock(&self.st);
+            proxy_for(&url, &|k| st.env_get(k))
+        };
+        if let Some(px) = proxy {
+            if let Ok(px) = ureq::Proxy::new(px) {
+                builder = builder.proxy(px);
+            }
+        }
+        let agent = builder.build();
+        let mut req = agent.request(&method, &url);
+        for h in p.vals('h') {
+            match h.split_once(':') {
+                Some((k, v)) if !k.trim().is_empty() => req = req.set(k.trim(), v.trim()),
+                _ => {
+                    cx.err_line(&format!("{name}: nieprawidłowy nagłówek '{h}' (użyj 'Nazwa: wartość')"));
+                    return 1;
+                }
+            }
+        }
+        if let Some(ct) = p.val('c') {
+            req = req.set("Content-Type", ct);
+        }
+        let result = match &body {
+            Some(b) => req.send_string(b),
+            None => req.call(),
+        };
+        let resp = match result {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, r)) => {
+                cx.err_line(&format!("{name}: błąd HTTP {code} {}", r.status_text()));
+                return 1;
+            }
+            Err(e) => {
+                cx.err_line(&format!("{name}: błąd połączenia: {e}"));
+                return 1;
+            }
+        };
+        if p.has('i') {
+            let mut s = format!("{} {}\n", resp.status(), resp.status_text());
+            for h in resp.headers_names() {
+                if let Some(v) = resp.header(&h) {
+                    s.push_str(&format!("{h}: {v}\n"));
+                }
+            }
+            s.push('\n');
+            cx.out_str(&s);
+        }
+        let mut out_file = match p.val('o') {
+            Some(f) => match fs::File::create(self.resolve(f)) {
+                Ok(fh) => Some((f.to_string(), fh)),
+                Err(e) => {
+                    cx.err_line(&format!("{name}: nie można zapisać '{f}': {e}"));
+                    return 1;
+                }
+            },
+            None => None,
+        };
+        let mut reader = resp.into_reader();
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            if self.cancelled() {
+                return 130;
+            }
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => match &mut out_file {
+                    Some((f, fh)) => {
+                        if let Err(e) = fh.write_all(&buf[..n]) {
+                            cx.err_line(&format!("{name}: nie można zapisać '{f}': {e}"));
+                            return 1;
+                        }
+                    }
+                    None => cx.out_bytes(&buf[..n]),
+                },
+                Err(e) => {
+                    cx.err_line(&format!("{name}: błąd połączenia: {e}"));
+                    return 1;
+                }
+            }
+        }
+        0
+    }
+
+    fn cmd_measure(&self, name: &str, args: &[String], cx: &mut Cx) -> i32 {
+        let p = match parse_args(args, &MEASURE_SPEC) {
+            Ok(p) => p,
+            Err(e) => {
+                cx.err_line(&format!("{name}: {e}"));
+                return 2;
+            }
+        };
+        let mut code = 0;
+        let srcs = self.read_sources(name, &p.pos, cx, &mut code);
+        if code != 0 && srcs.is_empty() {
+            return code;
+        }
+        let text: String = srcs.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("");
+        let lines: Vec<&str> = text.lines().collect();
+        if p.has('L') || p.has('W') || p.has('C') {
+            let mut s = String::new();
+            if p.has('L') {
+                s.push_str(&format!("Lines      : {}\n", lines.len()));
+            }
+            if p.has('W') {
+                s.push_str(&format!("Words      : {}\n", text.split_whitespace().count()));
+            }
+            if p.has('C') {
+                s.push_str(&format!("Characters : {}\n", text.chars().filter(|c| *c != '\n' && *c != '\r').count()));
+            }
+            cx.out_str(&format!("\n{s}\n"));
+            return code;
+        }
+        let want_stats = p.has('S') || p.has('A') || p.has('X') || p.has('N');
+        let mut nums: Vec<f64> = Vec::new();
+        if want_stats {
+            for l in lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+                match l.replace(',', ".").parse::<f64>() {
+                    Ok(v) => nums.push(v),
+                    Err(_) => {
+                        cx.err_line(&format!("{name}: nie można zinterpretować '{l}' jako liczby"));
+                        return 1;
+                    }
+                }
+            }
+        }
+        let mut s = format!("Count    : {}\n", if want_stats { nums.len() } else { lines.len() });
+        if want_stats {
+            let sum: f64 = nums.iter().sum();
+            if p.has('A') {
+                let v = if nums.is_empty() { String::new() } else { fmt_num(sum / nums.len() as f64) };
+                s.push_str(&format!("Average  : {v}\n"));
+            }
+            if p.has('S') {
+                s.push_str(&format!("Sum      : {}\n", fmt_num(sum)));
+            }
+            if p.has('X') {
+                let v = nums.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                s.push_str(&format!("Maximum  : {}\n", if nums.is_empty() { String::new() } else { fmt_num(v) }));
+            }
+            if p.has('N') {
+                let v = nums.iter().cloned().fold(f64::INFINITY, f64::min);
+                s.push_str(&format!("Minimum  : {}\n", if nums.is_empty() { String::new() } else { fmt_num(v) }));
+            }
+        }
+        cx.out_str(&format!("\n{s}\n"));
+        code
+    }
+}
+
 fn ls_header() -> String {
     format!("{:<5} {:<16} {:>12} {}\n{:<5} {:<16} {:>12} {}\n", "Mode", "LastWriteTime", "Length", "Name", "----", "-------------", "------", "----")
 }
@@ -3757,7 +4406,7 @@ impl Handle {
             }
             '\t' if !busy => self.tab_complete(ed),
             '\x0c' if !busy => {
-                inner.say("\x1b[2J\x1b[H");
+                inner.say("\x1b[H\x1b[2J\x1b[3J");
                 inner.draw_line(ed);
             }
             '\x01' if !busy => self.move_to(ed, 0),
@@ -4309,5 +4958,183 @@ mod tests {
         let o = run(&["cd /definitely/not/here", "help"]);
         assert!(o.contains("directory not found"), "{o}");
         assert!(o.contains("built-in shell"), "{o}");
+    }
+
+    #[test]
+    fn path_commands() {
+        let d = tmp();
+        fs::write(d.join("a.txt"), "x").unwrap();
+        fs::create_dir_all(d.join("sub")).unwrap();
+        let ds = d.display().to_string();
+        let sep = std::path::MAIN_SEPARATOR;
+        let o = run(&[
+            &format!("cd '{ds}'"),
+            "test-path a.txt",
+            "test-path nope.txt",
+            "test-path sub -PathType Container",
+            "test-path sub -PathType Leaf",
+            "test-path *.txt",
+            "test-path nope.txt || echo missing",
+            "join-path /tmp 'a b' c.txt",
+            "join-path C:\\x\\ \\y",
+            "split-path /usr/lib/file.tar.gz",
+            "split-path /usr/lib/file.tar.gz -Leaf",
+            "split-path /usr/lib/file.tar.gz -Extension",
+            "split-path /usr/lib/file.tar.gz -LeafBase",
+            "split-path C:\\dir\\f.txt -Qualifier",
+            "split-path C:\\dir\\f.txt",
+            "split-path /top",
+            "split-path rel/x -IsAbsolute",
+        ]);
+        let lines: Vec<&str> = o.lines().collect();
+        assert_eq!(&lines[..5], ["True", "False", "True", "False", "True"], "{o}");
+        assert_eq!(lines[5], "False");
+        assert_eq!(lines[6], "missing");
+        assert_eq!(lines[7], format!("/tmp{sep}a b{sep}c.txt"));
+        assert_eq!(lines[8], format!("C:\\x{sep}y"));
+        assert_eq!(lines[9], "/usr/lib");
+        assert_eq!(lines[10], "file.tar.gz");
+        assert_eq!(lines[11], ".gz");
+        assert_eq!(lines[12], "file.tar");
+        assert_eq!(lines[13], "C:");
+        assert_eq!(lines[14], "C:\\dir");
+        assert_eq!(lines[15], "/");
+        assert_eq!(lines[16], "False");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn measure_object() {
+        let d = tmp();
+        fs::write(d.join("n.txt"), "1\n2\n3\n4.5\n").unwrap();
+        fs::write(d.join("t.txt"), "one two\nthree\n").unwrap();
+        let ds = d.display().to_string();
+        let o = run(&[
+            &format!("cd '{ds}'"),
+            "cat n.txt | measure-object",
+            "cat n.txt | measure -Sum -Average -Maximum -Minimum",
+            "cat t.txt | measure-object -Line -Word -Character",
+            "echo abc | measure -Sum",
+        ]);
+        assert!(o.contains("Count    : 4"), "{o}");
+        assert!(o.contains("Sum      : 10.5"), "{o}");
+        assert!(o.contains("Average  : 2.625"), "{o}");
+        assert!(o.contains("Maximum  : 4.5"), "{o}");
+        assert!(o.contains("Minimum  : 1"), "{o}");
+        assert!(o.contains("Lines      : 2") && o.contains("Words      : 3") && o.contains("Characters : 12"), "{o}");
+        assert!(o.contains("abc"), "{o}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn process_commands() {
+        let me = std::process::id();
+        let o = run(&[&format!("get-process -Id {me}"), "get-process definitely_no_such_process_xyz"]);
+        assert!(o.contains("ProcessName"), "{o}");
+        assert!(o.contains(&me.to_string()), "{o}");
+        assert!(o.contains("definitely_no_such_process_xyz"), "{o}");
+        // własny proces nie może zostać zatrzymany
+        let o = run(&[&format!("stop-process -Id {me}")]);
+        assert!(o.contains(&me.to_string()), "{o}");
+        // zatrzymanie procesu potomnego
+        #[cfg(unix)]
+        {
+            let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+            let pid = child.id();
+            let o = run(&[&format!("stop-process -Id {pid}")]);
+            assert!(o.trim().is_empty() || !o.contains("cannot"), "{o}");
+            let start = std::time::Instant::now();
+            loop {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "child still alive");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    #[test]
+    fn proxy_selection() {
+        let env = |k: &str| match k {
+            "HTTPS_PROXY" => Some("http://proxy:8080".to_string()),
+            "NO_PROXY" => Some("internal.example.com,.corp".to_string()),
+            _ => None,
+        };
+        assert_eq!(proxy_for("https://example.com/x", &env).as_deref(), Some("http://proxy:8080"));
+        assert_eq!(proxy_for("http://example.com/x", &env), None);
+        assert_eq!(proxy_for("https://localhost:3000/", &env), None);
+        assert_eq!(proxy_for("https://a.internal.example.com/", &env), None);
+        assert_eq!(proxy_for("https://x.corp/", &env), None);
+    }
+
+    #[test]
+    fn web_requests_against_local_server() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap_or(0);
+                let mut len = 0usize;
+                let mut xcustom = String::new();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    let l = h.to_ascii_lowercase();
+                    if let Some(v) = l.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    if let Some(v) = h.strip_prefix("X-Custom:") {
+                        xcustom = v.trim().to_string();
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = std::io::Read::read_exact(&mut reader, &mut body);
+                let (status, text) = if first.contains("/missing") {
+                    ("404 Not Found", "nope".to_string())
+                } else {
+                    ("200 OK", format!("{} | custom={} | body={}", first.trim(), xcustom, String::from_utf8_lossy(&body)))
+                };
+                let resp = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{text}", text.len());
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let d = tmp();
+        let ds = d.display().to_string();
+        let base = format!("http://127.0.0.1:{port}");
+        let o = run(&[
+            &format!("cd '{ds}'"),
+            &format!("iwr {base}/hello"),
+            &format!("invoke-restmethod -Uri {base}/post -Method POST -Body 'a=1' -H 'X-Custom: yes'"),
+            &format!("irm {base}/save -OutFile out.txt"),
+            "cat out.txt",
+            &format!("iwr {base}/missing"),
+            &format!("iwr {base}/hello -i"),
+            "iwr",
+        ]);
+        assert!(o.contains("GET /hello HTTP/1.1 | custom= | body="), "{o}");
+        assert!(o.contains("POST /post HTTP/1.1 | custom=yes | body=a=1"), "{o}");
+        assert!(o.contains("GET /save"), "{o}");
+        assert!(o.contains("404") , "{o}");
+        assert!(o.contains("200 OK") && o.contains("content-type: text/plain") || o.contains("Content-Type: text/plain"), "{o}");
+        assert!(o.contains("-Uri") , "{o}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn clear_wipes_scrollback_too() {
+        let (h, out, _) = session();
+        wait(&h);
+        out.lock().unwrap().clear();
+        h.input("cls\r");
+        wait(&h);
+        assert!(out.lock().unwrap().contains("\x1b[2J") && out.lock().unwrap().contains("\x1b[3J"));
     }
 }
